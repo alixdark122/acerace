@@ -19,6 +19,7 @@ let pendingLogins = new Map();
 const recentMessages = new Set();
 setInterval(() => recentMessages.clear(), 10000);
 
+app.set('trust proxy', true);
 app.use(express.json());
 app.use('/assets', express.static(path.join(__dirname, 'assets')));
 
@@ -29,7 +30,13 @@ app.get('/', (req, res) => {
 // ==================== OAuth ====================
 const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
 const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
-const REDIRECT_URI = process.env.KICK_REDIRECT_URI || 'http://localhost:3000/auth/kick/callback';
+const REDIRECT_URI = process.env.KICK_REDIRECT_URI || null;
+
+function getRedirectUri(req) {
+    if (REDIRECT_URI) return REDIRECT_URI;
+    const proto = req.headers['x-forwarded-proto'] || req.protocol;
+    return `${proto}://${req.get('host')}/auth/kick/callback`;
+}
 
 function generateCodeVerifier() {
     return crypto.randomBytes(32).toString('base64url');
@@ -39,15 +46,21 @@ function generateCodeChallenge(verifier) {
 }
 
 app.get('/auth/kick', (req, res) => {
+    if (!KICK_CLIENT_ID || !KICK_CLIENT_SECRET) {
+        console.error('Missing Kick OAuth configuration:', { KICK_CLIENT_ID: !!KICK_CLIENT_ID, KICK_CLIENT_SECRET: !!KICK_CLIENT_SECRET });
+        return res.status(500).send('Kick OAuth is not configured. Please set KICK_CLIENT_ID and KICK_CLIENT_SECRET in your environment.');
+    }
+
     const verifier = generateCodeVerifier();
     const challenge = generateCodeChallenge(verifier);
     const state = crypto.randomBytes(16).toString('hex');
-    pendingLogins.set(state, { verifier });
+    const redirectUri = getRedirectUri(req);
+    pendingLogins.set(state, { verifier, redirectUri });
     const prompt = req.query.prompt || 'select_account';
 
     const params = new URLSearchParams({
         client_id: KICK_CLIENT_ID,
-        redirect_uri: REDIRECT_URI,
+        redirect_uri: redirectUri,
         response_type: 'code',
         scope: 'user:read channel:read events:subscribe',
         state: state,
@@ -71,7 +84,7 @@ app.get('/auth/kick/callback', async (req, res) => {
         const tokenParams = new URLSearchParams({
             grant_type: 'authorization_code',
             code: code,
-            redirect_uri: REDIRECT_URI,
+            redirect_uri: pending.redirectUri,
             client_id: KICK_CLIENT_ID,
             client_secret: KICK_CLIENT_SECRET,
             code_verifier: pending.verifier
